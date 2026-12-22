@@ -1,0 +1,4 @@
+*.exe
+settings.ini
+wifi-history*.csv
+test-output/
