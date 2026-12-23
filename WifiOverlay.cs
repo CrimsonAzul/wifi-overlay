@@ -1,5 +1,5 @@
-// Wi-Fi Overlay - a small always-on-top window that shows whether the Wi-Fi link or the internet is the problem.
-// It pings your own router (Wi-Fi hop) plus 1.1.1.1 and 8.8.8.8 (internet). It changes no network settings.
+// Wi-Fi Overlay - a small always-on-top window that shows whether the Wi-Fi (or Ethernet) link or the internet is the problem.
+// It pings your own router (the link) plus 1.1.1.1 and 8.8.8.8 (internet). It changes no network settings.
 // Build with build.ps1 (uses the C# compiler that ships with Windows, so C# 5 syntax only).
 using System;
 using System.Collections.Generic;
@@ -27,7 +27,7 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("Wi-Fi Overlay")]
 [assembly: AssemblyProduct("Wi-Fi Overlay")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace WifiOverlay
 {
@@ -53,7 +53,7 @@ namespace WifiOverlay
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
     }
 
-    sealed class Link { public bool Connected; public Guid Id; public int Signal = -1, Channel; public double Rx = -1; }
+    sealed class Link { public bool Connected, Wired; public Guid Id; public int Signal = -1, Channel; public double Rx = -1; }
 
     // Reads the live Wi-Fi link straight from Windows (much lighter than starting netsh every time).
     sealed class WlanReader : IDisposable
@@ -102,10 +102,45 @@ namespace WifiOverlay
         public void Dispose() { if (handle != IntPtr.Zero) { Native.WlanCloseHandle(handle, IntPtr.Zero); handle = IntPtr.Zero; } }
     }
 
+    // Finds a network cable that is in use. Virtual adapters (Docker, WSL, VPNs) also call themselves Ethernet, so only real hardware counts.
+    static class Cable
+    {
+        [DllImport("iphlpapi")] static extern int GetBestInterface(uint address, out int index);
+        public sealed class Card { public Guid Id; public bool Ethernet, Up, Gateway; public string Hardware = ""; public int Index; public double Mbps; }
+
+        public static Link Find()
+        {
+            var cards = new List<Card>(); int best;
+            foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
+                try
+                {
+                    var c = new Card { Id = new Guid(n.Id), Up = n.OperationalStatus == OperationalStatus.Up, Mbps = n.Speed / 1e6 };
+                    c.Ethernet = n.NetworkInterfaceType == NetworkInterfaceType.Ethernet || n.NetworkInterfaceType == NetworkInterfaceType.GigabitEthernet || n.NetworkInterfaceType == NetworkInterfaceType.FastEthernetT;
+                    if (!c.Ethernet && n.NetworkInterfaceType != NetworkInterfaceType.Wireless80211) continue;
+                    var ip = n.GetIPProperties(); c.Index = ip.GetIPv4Properties().Index;
+                    c.Gateway = ip.GatewayAddresses.Any(g => g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && g.Address.ToString() != "0.0.0.0");
+                    c.Hardware = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}\" + n.Id + @"\Connection", "PnpInstanceID", "") as string ?? "";
+                    cards.Add(c);
+                }
+                catch (Exception) { }       // an adapter that is just appearing or going away
+            if (GetBestInterface(0x01010101, out best) != 0) best = -1;
+            return Pick(cards, best);
+        }
+
+        // null = no cable in use. When Windows itself prefers the Wi-Fi although a cable is in, the Wi-Fi is what counts.
+        public static Link Pick(List<Card> cards, int best)
+        {
+            var wired = cards.Where(c => c.Ethernet && c.Up && c.Gateway && (c.Hardware.StartsWith(@"PCI\", StringComparison.OrdinalIgnoreCase) || c.Hardware.StartsWith(@"USB\", StringComparison.OrdinalIgnoreCase))).ToList();
+            if (wired.Count == 0 || cards.Any(c => !c.Ethernet && c.Up && c.Index == best)) return null;
+            var use = wired.FirstOrDefault(c => c.Index == best) ?? wired[0];
+            return new Link { Connected = true, Wired = true, Id = use.Id, Rx = use.Mbps > 0 ? use.Mbps : -1 };
+        }
+    }
+
     sealed class Reading
     {
         public DateTime Time = DateTime.Now;
-        public bool Connected;
+        public bool Connected, Wired;
         public int Signal = -1, Channel, RouterMs = -1, Lost, Sent, InternetMs = -1, Score;
         public double Rx = -1, Down, Up;
     }
@@ -121,9 +156,9 @@ namespace WifiOverlay
         }
 
         // Pings can slip through while the router has dropped to a crawl, so its send rate limits the score.
-        public static int RateCap(double rx)
+        public static int RateCap(double rx, bool wired)
         {
-            if (rx < 0) return 100;
+            if (rx < 0 || wired) return 100;
             return rx <= 2 ? 15 : rx <= 6.5 ? 35 : rx <= 13.5 ? 60 : 100;
         }
 
@@ -137,6 +172,7 @@ namespace WifiOverlay
         readonly AutoResetEvent wake = new AutoResetEvent(false);
         volatile bool stop;
         NetworkInterface nic; string gateway; Guid nicId; DateTime nicRead = DateTime.MinValue;
+        Link cable; DateTime cableRead = DateTime.MinValue; volatile bool changed;
         bool routerAnswers; long lastRx = -1, lastTx; DateTime lastBytes;
 
         public void Start() { var t = new Thread(Loop); t.IsBackground = true; t.Name = "sampler"; t.Start(); }
@@ -144,6 +180,19 @@ namespace WifiOverlay
         public void Wake() { wake.Set(); }
 
         void Loop()
+        {
+            NetworkAddressChangedEventHandler plug = delegate { changed = true; wake.Set(); };      // a cable or a Wi-Fi network came or went
+            NetworkChange.NetworkAddressChanged += plug;
+            try { Run(); } finally { NetworkChange.NetworkAddressChanged -= plug; }
+        }
+
+        Link Current(WlanReader wlan)
+        {
+            if (changed || (DateTime.UtcNow - cableRead).TotalSeconds >= 15) { if (changed) nicRead = DateTime.MinValue; changed = false; cable = Cable.Find(); cableRead = DateTime.UtcNow; }
+            return cable ?? wlan.Read();
+        }
+
+        void Run()
         {
             using (var wlan = new WlanReader())
                 while (!stop)
@@ -184,7 +233,7 @@ namespace WifiOverlay
         Reading Measure(WlanReader wlan)
         {
             var r = new Reading();
-            var before = wlan.Read();
+            var before = Current(wlan);
             if (before.Connected) FindGateway(before.Id); else { nic = null; gateway = null; lastRx = -1; }
 
             int count = EverySeconds <= 1 ? 10 : EverySeconds <= 2 ? 6 : 5;
@@ -199,8 +248,8 @@ namespace WifiOverlay
             foreach (var p in pings) p.Dispose();
             r.InternetMs = na < 0 ? nb : nb < 0 ? na : Math.Min(na, nb);
 
-            var link = wlan.Read();     // after the pings, so the rate is the one they were sent at
-            r.Connected = link.Connected; r.Signal = link.Signal; r.Channel = link.Channel; r.Rx = link.Rx;
+            var link = before.Wired ? before : wlan.Read();     // after the pings, so the rate is the one they were sent at
+            r.Connected = link.Connected; r.Wired = link.Wired; r.Signal = link.Signal; r.Channel = link.Channel; r.Rx = link.Rx;
             var ok = times.Where(x => x >= 0).OrderBy(x => x).ToList();
             r.Sent = times.Count; r.Lost = times.Count - ok.Count;
             if (ok.Count > 0) { r.RouterMs = ok[ok.Count / 2]; routerAnswers = true; }
@@ -211,7 +260,7 @@ namespace WifiOverlay
                 score = times.Average(x => Score.Ping(x));
                 // some routers and hotspots never answer pings: judge those by the internet reply instead
                 if (!routerAnswers && r.InternetMs >= 0) score = Score.Ping(r.InternetMs / 3);
-                score = Math.Min(score, Score.RateCap(r.Rx));
+                score = Math.Min(score, Score.RateCap(r.Rx, r.Wired));
             }
             r.Score = (int)Math.Round(score);
 
@@ -250,7 +299,14 @@ namespace WifiOverlay
         public void Set(string k, object v)
         {
             d[k] = Convert.ToString(v, CultureInfo.InvariantCulture);
-            try { File.WriteAllLines(file, d.OrderBy(p => p.Key).Select(p => p.Key + "=" + p.Value)); } catch (Exception) { }
+            try
+            {
+                // written fully to disk first and swapped in afterwards, so a power cut can't leave an empty file
+                var b = Encoding.UTF8.GetBytes(string.Join(Environment.NewLine, d.OrderBy(p => p.Key).Select(p => p.Key + "=" + p.Value)) + Environment.NewLine); string tmp = file + ".new";
+                using (var f = new FileStream(tmp, FileMode.Create, FileAccess.Write)) { f.Write(b, 0, b.Length); f.Flush(true); }
+                if (File.Exists(file)) File.Replace(tmp, file, null); else File.Move(tmp, file);
+            }
+            catch (Exception) { }
         }
     }
 
@@ -288,12 +344,12 @@ namespace WifiOverlay
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "WifiOverlay";
         readonly string folder; readonly Settings cfg; readonly Sampler sampler = new Sampler();
         readonly Border card = new Border(); readonly StackPanel details = new StackPanel(); readonly StackPanel extra = new StackPanel();
-        readonly Ellipse dot = new Ellipse(); readonly TextBlock word = new TextBlock(), score = new TextBlock(), hint = new TextBlock();
-        readonly Spark spark = new Spark(); readonly Dictionary<string, TextBlock> values = new Dictionary<string, TextBlock>();
+        readonly Ellipse dot = new Ellipse(); readonly TextBlock word = new TextBlock(), score = new TextBlock(), kind = new TextBlock(), hint = new TextBlock();
+        readonly Spark spark = new Spark(); readonly Dictionary<string, TextBlock> values = new Dictionary<string, TextBlock>(), labels = new Dictionary<string, TextBlock>();
         readonly ContextMenu menu = new ContextMenu(); readonly List<Action> refresh = new List<Action>();
         readonly Forms.NotifyIcon tray = new Forms.NotifyIcon(); readonly Dictionary<Level, System.Drawing.Icon> icons = new Dictionary<Level, System.Drawing.Icon>();
         readonly DispatcherTimer timer = new DispatcherTimer(); readonly Queue<int> recent = new Queue<int>();
-        IntPtr hwnd; Level level = Level.Starting; string beepState = ""; int netFails; bool userHidden, placing, hotkey;
+        IntPtr hwnd; Level level = Level.Starting; string beepState = ""; int netFails; bool userHidden, placing, hotkey, wired;
         DateTime lastReading = DateTime.Now, goodSince = DateTime.MaxValue, lastLog = DateTime.MinValue, avgStart = DateTime.Now; Level lastLogged = Level.Starting;
         double avgSum; int avgCount;
 
@@ -326,9 +382,10 @@ namespace WifiOverlay
             score.FontSize = 15; score.FontWeight = FontWeights.SemiBold; score.Foreground = Look.Text; score.Margin = new Thickness(10, 0, 0, 0);
             score.HorizontalAlignment = HorizontalAlignment.Right; score.VerticalAlignment = VerticalAlignment.Center;
             var head = new Grid();
-            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new ColumnDefinition());
-            Grid.SetColumn(word, 1); Grid.SetColumn(score, 2);
-            head.Children.Add(dot); head.Children.Add(word); head.Children.Add(score);
+            for (int i = 0; i < 3; i++) head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new ColumnDefinition());
+            kind.Text = "Ethernet"; kind.FontSize = 12; kind.Foreground = Look.Label; kind.Margin = new Thickness(8, 1, 0, 0); kind.VerticalAlignment = VerticalAlignment.Center; kind.Visibility = Visibility.Collapsed;
+            Grid.SetColumn(word, 1); Grid.SetColumn(kind, 2); Grid.SetColumn(score, 3);
+            head.Children.Add(dot); head.Children.Add(word); head.Children.Add(kind); head.Children.Add(score);
 
             hint.FontSize = 11.5; hint.Foreground = Look.Label; hint.TextTrimming = TextTrimming.CharacterEllipsis; hint.Margin = new Thickness(0, 1, 0, 7);
             spark.Height = 24; spark.Margin = new Thickness(0, 0, 0, 6);
@@ -346,7 +403,7 @@ namespace WifiOverlay
         void Row(Panel to, string label)
         {
             var g = new Grid { Margin = new Thickness(0, 1, 0, 1) };
-            g.Children.Add(new TextBlock { Text = label, FontSize = 12, Foreground = Look.Label });
+            var l = new TextBlock { Text = label, FontSize = 12, Foreground = Look.Label }; g.Children.Add(l); labels[label] = l;
             var v = new TextBlock { FontSize = 12, Foreground = Look.Text, HorizontalAlignment = HorizontalAlignment.Right, Text = "-" };
             g.Children.Add(v); to.Children.Add(g); values[label] = v;
         }
@@ -383,6 +440,9 @@ namespace WifiOverlay
             Click("Restart the average", delegate { ResetAverage(); });
             var start = Click("Start with Windows", delegate { SetAutoStart(!AutoStart()); });
             refresh.Add(delegate { start.IsChecked = AutoStart(); });
+            var tell = Click("Tell me about new versions", delegate { Updater.Enabled = !Updater.Enabled; });
+            refresh.Add(delegate { tell.IsChecked = Updater.Enabled; });
+            Click("Check for updates now", delegate { Updater.Look(true); });
             menu.Items.Add(new Separator());
             var hide = Click("Hide", delegate { ToggleHidden(); });
             refresh.Add(delegate { hide.Header = userHidden ? "Show" : "Hide"; hide.InputGestureText = hotkey ? "Ctrl+Alt+W" : ""; });
@@ -458,7 +518,7 @@ namespace WifiOverlay
             Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, cfg.On("through") ? ex | Native.WS_EX_TRANSPARENT : ex & ~Native.WS_EX_TRANSPARENT);
         }
 
-        void ToggleHidden() { userHidden = !userHidden; if (!userHidden) goodSince = DateTime.Now; UpdateVisible(); }
+        public void ToggleHidden() { userHidden = !userHidden; if (!userHidden) goodSince = DateTime.Now; UpdateVisible(); }
 
         void UpdateVisible()
         {
@@ -547,6 +607,7 @@ namespace WifiOverlay
         void Show(Reading r)
         {
             lastReading = DateTime.Now;
+            if (r.Connected && r.Wired != wired) { wired = r.Wired; recent.Clear(); netFails = 0; ResetAverage(); }       // plugged in or unplugged: start fresh
             int keep = sampler.EverySeconds <= 1 ? 5 : sampler.EverySeconds <= 2 ? 3 : 2;
             recent.Enqueue(r.Score); while (recent.Count > keep) recent.Dequeue();
             double avg = recent.Average();
@@ -573,23 +634,26 @@ namespace WifiOverlay
 
         void Paint(Reading r, int avg = 0)
         {
-            string w, h;
+            string w, h, link = wired ? "Ethernet" : "Wi-Fi";
             switch (level)
             {
-                case Level.Good: w = "GOOD"; h = "The Wi-Fi link is fine"; break;
-                case Level.Shaky: w = "SHAKY"; h = "The Wi-Fi link is slowing down"; break;
-                case Level.Bad: w = "BAD"; h = "Wi-Fi is stalled. Try moving the laptop."; break;
-                case Level.NoInternet: w = "NO INTERNET"; h = "Wi-Fi is fine. The line or router isn't."; break;
-                case Level.NoWifi: w = "NO WI-FI"; h = "Not connected to a Wi-Fi network"; break;
+                case Level.Good: w = "GOOD"; h = "The " + link + " link is fine"; break;
+                case Level.Shaky: w = "SHAKY"; h = "The " + link + " link is slowing down"; break;
+                case Level.Bad: w = "BAD"; h = wired ? "Stalled. Check the cable and the router." : "Wi-Fi is stalled. Try moving the laptop."; break;
+                case Level.NoInternet: w = "NO INTERNET"; h = link + " is fine. The line or router isn't."; break;
+                case Level.NoWifi: w = "NOT CONNECTED"; h = "No Wi-Fi network and no cable"; break;
                 default: w = "CHECKING"; h = "Waiting for the first readings"; break;
             }
             word.Text = w; word.Foreground = Look.Of(level); dot.Fill = Look.Of(level); hint.Text = h;
             bool on = r != null && r.Connected;
+            kind.Visibility = wired && level != Level.NoWifi && level != Level.Starting ? Visibility.Visible : Visibility.Collapsed;
+            labels["Router sends at"].Text = wired ? "Cable speed" : "Router sends at";
+            foreach (var n in new[] { "Signal", "Channel" }) ((Grid)values[n].Parent).Visibility = wired ? Visibility.Collapsed : Visibility.Visible;
             score.Text = on ? avg.ToString() : "";
             values["Router reply"].Text = !on ? "-" : r.RouterMs < 0 ? "none" : r.RouterMs + " ms";
             values["Router sends at"].Text = !on || r.Rx < 0 ? "-" : N(r.Rx) + " Mbps";
-            values["Router sends at"].Foreground = on && r.Rx >= 0 && r.Rx <= 6.5 ? Look.Of(Level.Bad) : Look.Text;
-            values["Internet reply"].Text = r == null ? "-" : r.InternetMs >= 0 ? r.InternetMs + " ms" : level == Level.Bad ? "none (Wi-Fi stalled)" : "none";
+            values["Router sends at"].Foreground = on && r.Rx >= 0 && r.Rx <= (wired ? 10 : 6.5) ? Look.Of(Level.Bad) : Look.Text;
+            values["Internet reply"].Text = r == null ? "-" : r.InternetMs >= 0 ? r.InternetMs + " ms" : level == Level.Bad ? "none (" + link + " stalled)" : "none";
             values["Lost pings"].Text = !on ? "-" : r.Lost + " of " + r.Sent;
             values["Signal"].Text = !on || r.Signal < 0 ? "-" : r.Signal + "%";
             values["Channel"].Text = !on || r.Channel <= 0 ? "-" : r.Channel.ToString();
@@ -597,7 +661,7 @@ namespace WifiOverlay
             values["Upload now"].Text = !on ? "-" : r.Up.ToString("0.0", CultureInfo.InvariantCulture) + " Mbps";
             if (avgCount > 0) values["Average score"].Text = Math.Round(avgSum / avgCount) + " since " + avgStart.ToString("HH:mm");
             tray.Icon = IconFor(level);
-            tray.Text = "Wi-Fi: " + w + (on ? " " + avg : "") + (r != null && r.InternetMs >= 0 ? ", internet " + r.InternetMs + " ms" : "");
+            tray.Text = link + ": " + w + (on ? " " + avg : "") + (r != null && r.InternetMs >= 0 ? ", internet " + r.InternetMs + " ms" : "");
         }
 
         static string N(double v) { return v.ToString("0.#", CultureInfo.InvariantCulture); }
@@ -630,8 +694,8 @@ namespace WifiOverlay
                 var fi = new FileInfo(file);
                 if (fi.Exists && fi.Length > 20000000) { string old = Path.Combine(folder, "wifi-history-old.csv"); File.Delete(old); fi.MoveTo(old); }
                 var sb = new StringBuilder();
-                if (!File.Exists(file)) sb.AppendLine("time,state,score,router_ms,lost,sent,router_sends_mbps,internet_ms,signal_pct,channel,down_mbps,up_mbps");
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd HH:mm:ss},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10:0.00},{11:0.00}", r.Time, level, r.Score, r.RouterMs, r.Lost, r.Sent, r.Rx, r.InternetMs, r.Signal, r.Channel, r.Down, r.Up));
+                if (!File.Exists(file)) sb.AppendLine("time,state,score,router_ms,lost,sent,router_sends_mbps,internet_ms,signal_pct,channel,down_mbps,up_mbps,connection");
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd HH:mm:ss},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10:0.00},{11:0.00},{12}", r.Time, level, r.Score, r.RouterMs, r.Lost, r.Sent, r.Rx, r.InternetMs, r.Signal, r.Channel, r.Down, r.Up, !r.Connected ? "none" : r.Wired ? "Ethernet" : "Wi-Fi"));
                 File.AppendAllText(file, sb.ToString());
             }
             catch (Exception) { }
@@ -647,13 +711,19 @@ namespace WifiOverlay
 #if SELFTEST
             return Overlay.SelfTest(args[0]);
 #else
+            Updater.Setup("WifiOverlay", "Wi-Fi Overlay", "wifi-overlay", @"Local\WifiOverlayQuit"); if (Updater.Handle(args)) return 0;
             bool first;
+            using (var bye = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WifiOverlayQuit"))
+            using (var again = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WifiOverlayToggle"))
             using (var one = new Mutex(true, @"Local\WifiOverlay", out first))
             {
-                if (!first) { MessageBox.Show("Wi-Fi Overlay is already running. Look for its coloured dot near the clock (you may need to click the ^ arrow).", "Wi-Fi Overlay"); return 1; }
+                if (!first) { again.Set(); return 0; }      // already running, so opening it again (the desktop shortcut) shows or hides it
                 var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
                 var w = new Overlay(folder);
                 app.MainWindow = w; w.Show(); w.Begin();
+                ThreadPool.RegisterWaitForSingleObject(again, delegate { w.Dispatcher.BeginInvoke(new Action(w.ToggleHidden)); }, null, -1, false);
+                ThreadPool.RegisterWaitForSingleObject(bye, delegate { w.Dispatcher.BeginInvoke(new Action(w.Close)); }, null, -1, true);        // an update is about to replace this version
+                Updater.Begin("");
                 return app.Run();
             }
 #endif

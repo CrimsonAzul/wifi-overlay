@@ -71,8 +71,19 @@ namespace WifiOverlay
             Feed(R(100, 5, 39, -1, 0), 2); Check("two missed internet replies are not an outage yet", level != Level.NoInternet);
             Feed(R(100, 5, 39, -1, 0), 2); Check("no internet", level == Level.NoInternet); Shot(Path.Combine(dir, "normal-nointernet.png"));
             Hit("Size", "Mini"); Shot(Path.Combine(dir, "mini-nointernet.png")); Hit("Size", "Normal");
-            Show(new Reading { Connected = false }); Check("no wi-fi", level == Level.NoWifi && score.Text == ""); Shot(Path.Combine(dir, "normal-nowifi.png"));
+            Show(new Reading { Connected = false }); Check("not connected", level == Level.NoWifi && score.Text == ""); Shot(Path.Combine(dir, "normal-nowifi.png"));
             Feed(R(100, 5, 39, 23, 0), 3); Check("recovers to good", level == Level.Good);
+            // plugging a cable in, and pulling it out again
+            Func<int, double, Reading> cable = delegate(int sc, double speed) { var r = R(sc, 1, speed, 20, 0); r.Wired = true; r.Signal = -1; r.Channel = 0; return r; };
+            Feed(R(12, 410, 2, 454, 2), 3); Show(cable(100, 1000)); Check("a cable switches it to Ethernet at once, without the bad Wi-Fi readings", wired && level == Level.Good && kind.IsVisible && hint.Text.Contains("Ethernet") && avgCount == 1);
+            Check("and shows the cable's speed", labels["Router sends at"].Text == "Cable speed" && values["Router sends at"].Text == "1000 Mbps"); Feed(cable(100, 1000), 5); Shot(Path.Combine(dir, "ethernet-normal.png"));
+            Hit("Size", "Full"); Check("no signal or channel on a cable", !((Grid)values["Signal"].Parent).IsVisible && !((Grid)values["Channel"].Parent).IsVisible && InCorner("br")); Shot(Path.Combine(dir, "ethernet-full.png")); Hit("Size", "Mini"); Shot(Path.Combine(dir, "ethernet-mini.png")); Hit("Size", "Normal");
+            Feed(cable(0, 1000), 3); Check("a stalled cable isn't blamed on Wi-Fi", level == Level.Bad && !hint.Text.Contains("laptop")); Show(R(100, 5, 39, 23, 0)); Check("unplugged: back to Wi-Fi", !wired && !kind.IsVisible && level == Level.Good && hint.Text.Contains("Wi-Fi") && labels["Router sends at"].Text == "Router sends at"); Feed(R(100, 5, 39, 23, 0), 3);
+            var wifi = new Cable.Card { Up = true, Gateway = true, Index = 5, Hardware = @"PCI\VEN_8086" }; var port = new Cable.Card { Ethernet = true, Up = true, Gateway = true, Index = 9, Hardware = @"PCI\VEN_10EC", Mbps = 1000 };
+            var usb = new Cable.Card { Ethernet = true, Up = true, Gateway = true, Index = 12, Hardware = @"USB\VID_04E8", Mbps = 425 }; var docker = new Cable.Card { Ethernet = true, Up = true, Gateway = true, Index = 30, Hardware = @"ROOT\VMS_MP\0000" }; var idle = new Cable.Card { Ethernet = true, Index = 9, Hardware = @"PCI\VEN_10EC" };
+            Func<int, Cable.Card[], Link> pick = delegate(int best, Cable.Card[] c) { return Cable.Pick(c.ToList(), best); };
+            Check("cable and Wi-Fi together: the cable", pick(9, new[] { wifi, port }) != null && pick(9, new[] { wifi, port }).Rx == 1000); Check("a USB adapter or phone counts too", pick(12, new[] { wifi, usb }) != null); Check("no cable, or nothing at its other end: Wi-Fi", pick(5, new[] { wifi, idle }) == null && pick(-1, new[] { idle }) == null);
+            Check("Docker, WSL and VPN adapters don't count", pick(30, new[] { wifi, docker }) == null); Check("Windows using the Wi-Fi anyway: Wi-Fi", pick(5, new[] { wifi, port }) == null); Check("a VPN on top of a cable: the cable", pick(77, new[] { wifi, port }) != null); Check("(no cable is in use on this PC now)", Cable.Find() == null);
             // options
             foreach (var c in new[] { "Top left", "Top right", "Bottom left", "Bottom right" }) { Hit("Position", c); var p = c.ToLower().Split(' '); Check("position " + c, InCorner("" + p[0][0] + p[1][0])); }
             double h0 = ActualHeight; Hit("Text size", "Extra"); Check("extra large text", ActualHeight > h0 * 1.4 && InCorner("br")); Shot(Path.Combine(dir, "normal-xl.png")); Hit("Text size", "Medium"); Check("back to medium", Math.Abs(ActualHeight - h0) < 1);
@@ -102,7 +113,7 @@ namespace WifiOverlay
             // live reading against netsh
             var s2 = new Sampler(); Reading live = null; var got = new ManualResetEvent(false); s2.Ready += delegate(Reading r) { live = r; got.Set(); }; s2.Start(); got.WaitOne(6000); s2.Stop();
             log.Add(live == null ? "live: none" : string.Format("live: connected {0} signal {1} ch {2} rx {3} router {4} ms lost {5}/{6} internet {7} ms score {8}", live.Connected, live.Signal, live.Channel, live.Rx, live.RouterMs, live.Lost, live.Sent, live.InternetMs, live.Score));
-            Check("live reading works", live != null && live.Connected && live.Rx > 0 && live.Channel > 0 && live.Sent == 6);
+            Check("live reading works", live != null && live.Connected && live.Rx > 0 && !live.Wired && live.Channel > 0 && live.Sent == 6);
         }
     }
 }
