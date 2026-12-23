@@ -27,7 +27,7 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("Wi-Fi Overlay")]
 [assembly: AssemblyProduct("Wi-Fi Overlay")]
-[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.1.2.0")]
 
 namespace WifiOverlay
 {
