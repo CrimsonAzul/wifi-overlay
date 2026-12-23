@@ -27,7 +27,7 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("Wi-Fi Overlay")]
 [assembly: AssemblyProduct("Wi-Fi Overlay")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
 
 namespace WifiOverlay
 {
@@ -48,6 +48,12 @@ namespace WifiOverlay
         [DllImport("user32")] public static extern bool RegisterHotKey(IntPtr h, int id, uint modifiers, uint key);
         [DllImport("user32")] public static extern bool UnregisterHotKey(IntPtr h, int id);
         [DllImport("user32")] public static extern bool DestroyIcon(IntPtr h);
+        [DllImport("user32")] static extern short GetAsyncKeyState(int key);
+        [DllImport("user32")] static extern bool GetCursorPos(out System.Drawing.Point p);
+        [DllImport("user32")] static extern IntPtr WindowFromPoint(System.Drawing.Point p);
+        [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        public static bool Clicked() { int left = GetAsyncKeyState(1), right = GetAsyncKeyState(2); return ((left | right) & 0x8001) != 0; }       // a mouse button is down, or was since the last time this was asked
+        public static bool MouseOverOwnWindow() { System.Drawing.Point p; uint pid; GetCursorPos(out p); GetWindowThreadProcessId(WindowFromPoint(p), out pid); return pid == Process.GetCurrentProcess().Id; }
 
         public const int GWL_EXSTYLE = -20, WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WM_HOTKEY = 0x312;
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
@@ -448,22 +454,24 @@ namespace WifiOverlay
             refresh.Add(delegate { hide.Header = userHidden ? "Show" : "Hide"; hide.InputGestureText = hotkey ? "Ctrl+Alt+W" : ""; });
             Click("Quit", delegate { Close(); });
 
-            menu.Opened += delegate
-            {
-                RefreshMenu();
-                var src = PresentationSource.FromVisual(menu) as HwndSource;      // so a click elsewhere closes it
-                if (src != null) Native.SetForegroundWindow(src.Handle);
-            };
+            // Windows doesn't always let the overlay become the active window, and then a click in another program would leave the menu open. So watch for such clicks while it is open.
+            var outside = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+            outside.Tick += delegate { if (Native.Clicked() && !Native.MouseOverOwnWindow()) menu.IsOpen = false; };
+            menu.Opened += delegate { RefreshMenu(); Native.Clicked(); outside.Start(); }; menu.Closed += delegate { outside.Stop(); };
+            // The overlay has to be the active window before its menu opens, so that a click elsewhere closes it. Changing the active window afterwards would close it at once.
+            ContextMenuOpening += delegate { Native.SetForegroundWindow(hwnd); };
             ContextMenu = menu;
 
             tray.Text = "Wi-Fi Overlay"; tray.Icon = IconFor(Level.Starting);
             tray.MouseUp += delegate(object s, Forms.MouseEventArgs e)
             {
                 if (e.Button == Forms.MouseButtons.Left) ToggleHidden();
-                else if (e.Button == Forms.MouseButtons.Right) { menu.PlacementTarget = null; menu.Placement = PlacementMode.MousePoint; menu.IsOpen = true; }
+                else if (e.Button == Forms.MouseButtons.Right) OpenFromTray();
             };
             RefreshMenu();
         }
+
+        void OpenFromTray() { Native.SetForegroundWindow(hwnd); menu.PlacementTarget = null; menu.Placement = PlacementMode.MousePoint; menu.IsOpen = true; }
 
         MenuItem Click(string text, Action act) { var m = new MenuItem { Header = text }; m.Click += delegate(object s, RoutedEventArgs e) { e.Handled = true; act(); RefreshMenu(); }; menu.Items.Add(m); return m; }
 

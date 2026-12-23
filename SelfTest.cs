@@ -47,13 +47,56 @@ namespace WifiOverlay
         public static int SelfTest(string dir)
         {
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            if (Environment.GetCommandLineArgs().Contains("window")) { new Window { Width = 260, Height = 160, Left = 900, Top = 500, Title = "Another program", Topmost = true, ShowInTaskbar = false }.Show(); Pump(60000); return 0; }       // helper for the mouse test
             Directory.CreateDirectory(dir);
             foreach (var old in new[] { "settings.ini", "wifi-history.csv" }) File.Delete(Path.Combine(dir, old));
+            bool mouse = Environment.GetCommandLineArgs().Contains("mouse"); if (mouse) File.WriteAllText(Path.Combine(dir, "settings.ini"), "corner=free\r\nx=500\r\ny=300\r\nview=mini\r\n");
             var w = new Overlay(dir); ((Window)w).Show(); Pump(300);
-            try { w.Run(dir); } catch (Exception ex) { Check("no exception: " + ex, false); }
+            try { if (mouse) w.RunMouse(); else w.Run(dir); } catch (Exception ex) { Check("no exception: " + ex, false); }
             w.Close();
             File.WriteAllLines(Path.Combine(dir, "result.txt"), log);
             return fails;
+        }
+
+        // "SelfTest.exe <folder> mouse": real clicks, so the mouse pointer moves by itself for a few seconds
+        [System.Runtime.InteropServices.DllImport("user32")] static extern bool SetCursorPos(int x, int y);
+        [System.Runtime.InteropServices.DllImport("user32")] static extern bool GetCursorPos(out System.Drawing.Point p);
+        [System.Runtime.InteropServices.DllImport("user32")] static extern void mouse_event(uint what, int x, int y, uint data, IntPtr extra);
+        [System.Runtime.InteropServices.DllImport("user32")] static extern IntPtr WindowFromPoint(System.Drawing.Point p);
+        [System.Runtime.InteropServices.DllImport("user32")] static extern bool GetLastInputInfo(uint[] info);
+        [System.Runtime.InteropServices.DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        static bool Calm() { var i = new uint[] { 8, 0 }; return GetLastInputInfo(i) && unchecked((uint)Environment.TickCount - i[1]) > 2500; }
+        bool ClickAt(double x, double y, bool right, IntPtr expect)
+        {
+            var p = new System.Drawing.Point((int)x, (int)y); SetCursorPos(p.X, p.Y); Pump(120); if (expect != IntPtr.Zero && WindowFromPoint(p) != expect) return false;       // never click on something that isn't ours
+            mouse_event(right ? 8u : 2u, 0, 0, 0, IntPtr.Zero); Pump(60); mouse_event(right ? 16u : 4u, 0, 0, 0, IntPtr.Zero); return true;
+        }
+        string Watch(int[] at) { var seen = new List<string>(); int t = 0; foreach (int ms in at) { Pump(ms - t); t = ms; seen.Add(ms + (menu.IsOpen ? "+" : "-")); } return string.Join(" ", seen); }
+
+        void RunMouse()
+        {
+            Begin(); for (int i = 0; i < 600 && !Calm(); i++) Pump(200); System.Drawing.Point was; GetCursorPos(out was); var dpi = PresentationSource.FromVisual(this).CompositionTarget.TransformToDevice; var other = System.Diagnostics.Process.Start(System.Reflection.Assembly.GetExecutingAssembly().Location, "x window");
+            Func<double, double, Point> at = (dx, dy) => PointToScreen(new Point(dx, dy)); var times = new[] { 80, 200, 400, 800, 1500, 2600, 4600 };
+            try
+            {
+                Pump(1500); var o = dpi.Transform(new Point(1030, 600)); var oh = WindowFromPoint(new System.Drawing.Point((int)o.X, (int)o.Y)); uint owner; GetWindowThreadProcessId(oh, out owner); if (owner != other.Id) { Check("(the other program is reachable)", false); return; }
+                for (int round = 1; round <= 3; round++)
+                {
+                    if (!ClickAt(o.X, o.Y, false, oh)) { Check("(the other window is reachable)", false); return; } Pump(250); var c = at(30, 12); if (!ClickAt(c.X, c.Y, true, hwnd)) { Check("(the overlay is reachable)", false); return; }
+                    string seen = Watch(times); Check("right-click " + round + ": the menu stays open", !seen.Contains("-")); log.Add("      open after ms: " + seen);
+                    ClickAt(o.X, o.Y, false, IntPtr.Zero); Pump(400); Check("a click in another program closes it", !menu.IsOpen); menu.IsOpen = false; Pump(200);
+                }
+                var c2 = at(30, 12); ClickAt(c2.X, c2.Y, true, hwnd); Pump(500);
+                if (menu.IsOpen) { var item = Find("Only show", null); var q = item.PointToScreen(new Point(20, item.ActualHeight / 2)); bool old = cfg.On("quiet"); ClickAt(q.X, q.Y, false, IntPtr.Zero); Pump(500); Check("a click on an option uses it and closes the menu", cfg.On("quiet") != old && !menu.IsOpen); cfg.Set("quiet", "0"); UpdateVisible(); Pump(200); } else Check("(menu open for the option test)", false);
+                c2 = at(30, 12); ClickAt(c2.X, c2.Y, true, hwnd); Pump(500); var size = Find("Size", null); if (menu.IsOpen) { var q = size.PointToScreen(new Point(20, size.ActualHeight / 2)); SetCursorPos((int)q.X, (int)q.Y); mouse_event(1, 1, 0, 0, IntPtr.Zero); Pump(900); }
+                bool sub = menu.IsOpen && size.IsSubmenuOpen; Check("pointing at Size opens its choices", sub); if (sub) { var full = Find("Size", "Full"); var q = full.PointToScreen(new Point(20, full.ActualHeight / 2)); ClickAt(q.X, q.Y, false, IntPtr.Zero); Pump(500); Check("and picking one works", cfg.Get("view", "") == "full" && !menu.IsOpen); }
+                foreach (bool hide in new[] { false, true })
+                {
+                    if (hide) ToggleHidden(); ClickAt(o.X, o.Y, false, oh); Pump(300); OpenFromTray(); string tray = Watch(new[] { 200, 800, 2600 }); Check("opened from the tray icon it stays open too" + (hide ? ", also with the overlay hidden" : ""), !tray.Contains("-")); log.Add("      open after ms: " + tray);
+                    bool hit = ClickAt(o.X - 100 * dpi.M11, o.Y, false, oh); Pump(400); Check("and a click in another program closes it", hit && !menu.IsOpen); menu.IsOpen = false; if (hide) ToggleHidden(); Pump(200);
+                }
+            }
+            finally { SetCursorPos(was.X, was.Y); try { other.Kill(); } catch (InvalidOperationException) { } }
         }
 
         void Run(string dir)
@@ -83,7 +126,7 @@ namespace WifiOverlay
             var usb = new Cable.Card { Ethernet = true, Up = true, Gateway = true, Index = 12, Hardware = @"USB\VID_04E8", Mbps = 425 }; var docker = new Cable.Card { Ethernet = true, Up = true, Gateway = true, Index = 30, Hardware = @"ROOT\VMS_MP\0000" }; var idle = new Cable.Card { Ethernet = true, Index = 9, Hardware = @"PCI\VEN_10EC" };
             Func<int, Cable.Card[], Link> pick = delegate(int best, Cable.Card[] c) { return Cable.Pick(c.ToList(), best); };
             Check("cable and Wi-Fi together: the cable", pick(9, new[] { wifi, port }) != null && pick(9, new[] { wifi, port }).Rx == 1000); Check("a USB adapter or phone counts too", pick(12, new[] { wifi, usb }) != null); Check("no cable, or nothing at its other end: Wi-Fi", pick(5, new[] { wifi, idle }) == null && pick(-1, new[] { idle }) == null);
-            Check("Docker, WSL and VPN adapters don't count", pick(30, new[] { wifi, docker }) == null); Check("Windows using the Wi-Fi anyway: Wi-Fi", pick(5, new[] { wifi, port }) == null); Check("a VPN on top of a cable: the cable", pick(77, new[] { wifi, port }) != null); Check("(no cable is in use on this PC now)", Cable.Find() == null);
+            Check("Docker, WSL and VPN adapters don't count", pick(30, new[] { wifi, docker }) == null); Check("Windows using the Wi-Fi anyway: Wi-Fi", pick(5, new[] { wifi, port }) == null); Check("a VPN on top of a cable: the cable", pick(77, new[] { wifi, port }) != null); bool plugged = Cable.Find() != null; log.Add("      a cable is in use on this PC now: " + plugged);
             // options
             foreach (var c in new[] { "Top left", "Top right", "Bottom left", "Bottom right" }) { Hit("Position", c); var p = c.ToLower().Split(' '); Check("position " + c, InCorner("" + p[0][0] + p[1][0])); }
             double h0 = ActualHeight; Hit("Text size", "Extra"); Check("extra large text", ActualHeight > h0 * 1.4 && InCorner("br")); Shot(Path.Combine(dir, "normal-xl.png")); Hit("Text size", "Medium"); Check("back to medium", Math.Abs(ActualHeight - h0) < 1);
@@ -113,7 +156,7 @@ namespace WifiOverlay
             // live reading against netsh
             var s2 = new Sampler(); Reading live = null; var got = new ManualResetEvent(false); s2.Ready += delegate(Reading r) { live = r; got.Set(); }; s2.Start(); got.WaitOne(6000); s2.Stop();
             log.Add(live == null ? "live: none" : string.Format("live: connected {0} signal {1} ch {2} rx {3} router {4} ms lost {5}/{6} internet {7} ms score {8}", live.Connected, live.Signal, live.Channel, live.Rx, live.RouterMs, live.Lost, live.Sent, live.InternetMs, live.Score));
-            Check("live reading works", live != null && live.Connected && live.Rx > 0 && !live.Wired && live.Channel > 0 && live.Sent == 6);
+            Check("live reading works", live != null && live.Connected && live.Rx > 0 && live.Wired == plugged && (plugged || live.Channel > 0) && live.Sent == 6);
         }
     }
 }
