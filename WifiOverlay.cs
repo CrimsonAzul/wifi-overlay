@@ -27,7 +27,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("Wi-Fi Overlay")]
 [assembly: AssemblyProduct("Wi-Fi Overlay")]
-[assembly: AssemblyVersion("1.1.2.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]      // never load a library from the program's own folder
 
 namespace WifiOverlay
 {
@@ -146,7 +147,7 @@ namespace WifiOverlay
     sealed class Reading
     {
         public DateTime Time = DateTime.Now;
-        public bool Connected, Wired;
+        public bool Connected, Wired, Silent;            // Silent: this router never answers pings, which is a setting and not a fault
         public int Signal = -1, Channel, RouterMs = -1, Lost, Sent, InternetMs = -1, Score;
         public double Rx = -1, Down, Up;
     }
@@ -266,6 +267,7 @@ namespace WifiOverlay
                 score = times.Average(x => Score.Ping(x));
                 // some routers and hotspots never answer pings: judge those by the internet reply instead
                 if (!routerAnswers && r.InternetMs >= 0) score = Score.Ping(r.InternetMs / 3);
+                r.Silent = !routerAnswers && r.InternetMs >= 0;
                 score = Math.Min(score, Score.RateCap(r.Rx, r.Wired));
             }
             r.Score = (int)Math.Round(score);
@@ -357,7 +359,7 @@ namespace WifiOverlay
         readonly DispatcherTimer timer = new DispatcherTimer(); readonly Queue<int> recent = new Queue<int>();
         IntPtr hwnd; Level level = Level.Starting; string beepState = ""; int netFails; bool userHidden, placing, hotkey, wired;
         DateTime lastReading = DateTime.Now, goodSince = DateTime.MaxValue, lastLog = DateTime.MinValue, avgStart = DateTime.Now; Level lastLogged = Level.Starting;
-        double avgSum; int avgCount;
+        double avgSum; int avgCount; bool headerSeen;
 
         public Overlay(string folder)
         {
@@ -658,11 +660,11 @@ namespace WifiOverlay
             labels["Router sends at"].Text = wired ? "Cable speed" : "Router sends at";
             foreach (var n in new[] { "Signal", "Channel" }) ((Grid)values[n].Parent).Visibility = wired ? Visibility.Collapsed : Visibility.Visible;
             score.Text = on ? avg.ToString() : "";
-            values["Router reply"].Text = !on ? "-" : r.RouterMs < 0 ? "none" : r.RouterMs + " ms";
+            values["Router reply"].Text = !on ? "-" : r.Silent ? "doesn't answer" : r.RouterMs < 0 ? "none" : r.RouterMs + " ms";
             values["Router sends at"].Text = !on || r.Rx < 0 ? "-" : N(r.Rx) + " Mbps";
             values["Router sends at"].Foreground = on && r.Rx >= 0 && r.Rx <= (wired ? 10 : 6.5) ? Look.Of(Level.Bad) : Look.Text;
             values["Internet reply"].Text = r == null ? "-" : r.InternetMs >= 0 ? r.InternetMs + " ms" : level == Level.Bad ? "none (" + link + " stalled)" : "none";
-            values["Lost pings"].Text = !on ? "-" : r.Lost + " of " + r.Sent;
+            values["Lost pings"].Text = !on || r.Silent ? "-" : r.Lost + " of " + r.Sent;
             values["Signal"].Text = !on || r.Signal < 0 ? "-" : r.Signal + "%";
             values["Channel"].Text = !on || r.Channel <= 0 ? "-" : r.Channel.ToString();
             values["Download now"].Text = !on ? "-" : r.Down.ToString("0.0", CultureInfo.InvariantCulture) + " Mbps";
@@ -700,7 +702,8 @@ namespace WifiOverlay
             try
             {
                 var fi = new FileInfo(file);
-                if (fi.Exists && fi.Length > 20000000) { string old = Path.Combine(folder, "wifi-history-old.csv"); File.Delete(old); fi.MoveTo(old); }
+                bool oldKind = false; if (fi.Exists && !headerSeen) using (var first = fi.OpenText()) oldKind = !(first.ReadLine() ?? "").EndsWith(",connection"); headerSeen = true;      // written before 1.1.0, with one column less
+                if (fi.Exists && (oldKind || fi.Length > 20000000)) { string old = Path.Combine(folder, "wifi-history-old.csv"); File.Delete(old); fi.MoveTo(old); }
                 var sb = new StringBuilder();
                 if (!File.Exists(file)) sb.AppendLine("time,state,score,router_ms,lost,sent,router_sends_mbps,internet_ms,signal_pct,channel,down_mbps,up_mbps,connection");
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "{0:yyyy-MM-dd HH:mm:ss},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10:0.00},{11:0.00},{12}", r.Time, level, r.Score, r.RouterMs, r.Lost, r.Sent, r.Rx, r.InternetMs, r.Signal, r.Channel, r.Down, r.Up, !r.Connected ? "none" : r.Wired ? "Ethernet" : "Wi-Fi"));
@@ -731,7 +734,7 @@ namespace WifiOverlay
                 app.MainWindow = w; w.Show(); w.Begin();
                 ThreadPool.RegisterWaitForSingleObject(again, delegate { w.Dispatcher.BeginInvoke(new Action(w.ToggleHidden)); }, null, -1, false);
                 ThreadPool.RegisterWaitForSingleObject(bye, delegate { w.Dispatcher.BeginInvoke(new Action(w.Close)); }, null, -1, true);        // an update is about to replace this version
-                Updater.Begin("");
+                Updater.Begin(delegate { return ""; });
                 return app.Run();
             }
 #endif
